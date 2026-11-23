@@ -110,6 +110,7 @@ adaptive_dispatch_impl(
     // Named barrier indices
     constexpr int kNotifyBarrierIndex = 1;
     constexpr int kEndBarrierIndex = 2;
+    constexpr int kCountBarrierIndex = 3;
 
     // The data warp's channel: SM-major for the hybrid roles (one scale-out and one forward warp per channel); the direct path numbers its own
     const int channel_in_sm_idx = (warp_idx - kNumNotifyWarps) % kNumChannelsPerSM;
@@ -234,6 +235,21 @@ adaptive_dispatch_impl(
         end_sequence_done = true;
     };
 
+    const auto count_tokens = [&](const int& num_count_warps) {
+        auto rank_count = reinterpret_cast<int*>(smem);
+        auto expert_count = rank_count + num_ranks;
+        for (int i = sm_idx * num_count_warps + warp_idx; i < num_tokens; i += num_count_warps * kNumLaunchSMs) {
+            const auto dst_expert_idx = lane_idx < kNumTopk ?
+                topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank>(
+                    topo, static_cast<int>(__ldg(topk_idx + i * kNumTopk + lane_idx))) : -1;
+            if (dst_expert_idx >= 0)
+                atomicAdd_block(expert_count + dst_expert_idx, 1);
+            const auto dst_rank_idx = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
+            if (ptx::deduplicate(dst_rank_idx, lane_idx) and dst_rank_idx >= 0)
+                atomicAdd_block(rank_count + dst_rank_idx, 1);
+        }
+    };
+
     // Different warp roles
     if (warp_idx < kNumNotifyWarps) {
         // Assign shared memory
@@ -246,25 +262,16 @@ adaptive_dispatch_impl(
         #pragma unroll
         for (int i = 0; i < kNumAlignedElems / kNumNotifyThreads; ++ i)
             rank_expert_count[i * kNumNotifyThreads + thread_idx] = 0;
-        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-
-        // Atomic add on shared memory
-        const auto global_warp_idx = sm_idx * kNumNotifyWarps + warp_idx;
-        for (int i = global_warp_idx; i < num_tokens; i += kNumNotifyWarps * kNumLaunchSMs) {
-            // Expert choice can not be redundant
-            // NOTES: no assertions here as they are expensive
-            const auto dst_expert_idx = lane_idx < kNumTopk ?
-                topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank>(
-                    topo, static_cast<int>(__ldg(topk_idx + i * kNumTopk + lane_idx))) : -1;
-            if (dst_expert_idx >= 0)
-                atomicAdd_block(expert_count + dst_expert_idx, 1);
-
-            // Rank choice should do deduplication here
-            const auto dst_rank_idx = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
-            if (ptx::deduplicate(dst_rank_idx, lane_idx) and dst_rank_idx >= 0)
-                atomicAdd_block(rank_count + dst_rank_idx, 1);
-        }
-        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+        // Zero-copy sends need the counts first, so data warps help; fallback keeps count/send overlap.
+        if (use_zero_copy)
+            ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
+        else
+            ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+        count_tokens(use_zero_copy ? kNumThreads / 32 : kNumNotifyWarps);
+        if (use_zero_copy)
+            ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
+        else
+            ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
 
         EP_PROFILE_STAMP(ctx.local_base, DispatchCountLocal);
 
@@ -631,6 +638,11 @@ adaptive_dispatch_impl(
             }
         }
     } else if (is_direct) {
+        if (use_zero_copy) {
+            ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
+            count_tokens(kNumThreads / 32);
+            ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
+        }
         // Direct mode: every data warp (scale-out and forward warps alike) is a channel that TMA-stores its
         // tokens straight into the destination peers' scale-up buffers over NVLink; linked-list slots stay unused.
         constexpr int kNumDataWarps = kNumScaleoutWarps + kNumForwardWarps;
