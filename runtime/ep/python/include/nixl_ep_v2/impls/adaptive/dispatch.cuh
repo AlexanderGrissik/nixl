@@ -755,33 +755,47 @@ adaptive_dispatch_impl(
                     if (pos / 32 == j)
                         base = value;
                 }
-                const int row = base + stored_dst_slot_idx;
-                for (auto mask = ptx::gather(stored_dst_slot_idx >= 0); mask != 0; mask &= mask - 1) {
-                    const int owner_lane = ptx::ffs(mask);
+                const int row = stored_dst_slot_idx >= 0 ? base + stored_dst_slot_idx : -1;
+                if (stored_dst_slot_idx >= 0) {
+                    const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(stored_dst_rank_idx));
+                    ptx::tma_store_1d(transport.get_p2p_ptr(math::advance_ptr(zero_copy.x, static_cast<int64_t>(row) * kNumHiddenBytes), peer),
+                                     tma_buffer.get_hidden_ptr(), kNumHiddenBytes);
+                    auto* metadata = transport.get_p2p_ptr(zero_copy.src_metadata + static_cast<int64_t>(row) * (2 + kNumTopk), peer);
+                    metadata[0] = rank_idx * num_max_tokens_per_rank + token_idx;
+                    metadata[1] = stored_dst_slot_idx * kNumTopk + lane_idx;
+                }
+
+                // Flatten destination-owner lanes and routing entries; every lane participates in each shuffle.
+                for (int first = 0; first < kNumTopk * kNumTopk; first += 32) {
+                    const int task = first + lane_idx;
+                    const int owner_lane = task < kNumTopk * kNumTopk ? task / kNumTopk : 0;
+                    const int entry = task % kNumTopk;
                     const int dst_rank = ptx::exchange(stored_dst_rank_idx, owner_lane);
                     const int dst_row = ptx::exchange(row, owner_lane);
-                    const int dst_slot = ptx::exchange(stored_dst_slot_idx, owner_lane);
-                    const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(dst_rank));
-                    if (ptx::elect_one_sync())
-                        ptx::tma_store_1d(transport.get_p2p_ptr(math::advance_ptr(zero_copy.x, static_cast<int64_t>(dst_row) * kNumHiddenBytes), peer),
-                                         tma_buffer.get_hidden_ptr(), kNumHiddenBytes);
-                    if (lane_idx < kNumTopk) {
-                        const int expert = tma_buffer.get_topk_idx_ptr()[lane_idx];
-                        *transport.get_p2p_ptr(zero_copy.topk_idx + static_cast<int64_t>(dst_row) * kNumTopk + lane_idx, peer) =
-                            static_cast<topk_idx_t>(stored_dst_rank_idx == dst_rank ? expert - dst_rank * num_experts_per_rank : -1);
+                    const int entry_rank = ptx::exchange(stored_dst_rank_idx, entry);
+                    if (task < kNumTopk * kNumTopk and dst_row >= 0) {
+                        const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(dst_rank));
+                        const int expert = tma_buffer.get_topk_idx_ptr()[entry];
+                        *transport.get_p2p_ptr(zero_copy.topk_idx + static_cast<int64_t>(dst_row) * kNumTopk + entry, peer) =
+                            static_cast<topk_idx_t>(entry_rank == dst_rank ? expert - dst_rank * num_experts_per_rank : -1);
                         if (topk_weights != nullptr)
-                            *transport.get_p2p_ptr(zero_copy.topk_weights + static_cast<int64_t>(dst_row) * kNumTopk + lane_idx, peer) =
-                                tma_buffer.get_topk_weights_ptr()[lane_idx];
+                            *transport.get_p2p_ptr(zero_copy.topk_weights + static_cast<int64_t>(dst_row) * kNumTopk + entry, peer) =
+                                tma_buffer.get_topk_weights_ptr()[entry];
                     }
-                    if constexpr (kNumSFPacks > 0) {
-                        for (int i = lane_idx; i < kNumSFPacks; i += 32)
-                            *transport.get_p2p_ptr(zero_copy.sf + static_cast<int64_t>(dst_row) * zero_copy.sf_stride + i, peer) =
-                                tma_buffer.get_sf_ptr()[i];
+                }
+                if constexpr (kNumSFPacks > 0) {
+                    for (int first = 0; first < kNumTopk * kNumSFPacks; first += 32) {
+                        const int task = first + lane_idx;
+                        const int owner_lane = task < kNumTopk * kNumSFPacks ? task / kNumSFPacks : 0;
+                        const int pack = task % kNumSFPacks;
+                        const int dst_rank = ptx::exchange(stored_dst_rank_idx, owner_lane);
+                        const int dst_row = ptx::exchange(row, owner_lane);
+                        if (task < kNumTopk * kNumSFPacks and dst_row >= 0) {
+                            const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(dst_rank));
+                            *transport.get_p2p_ptr(zero_copy.sf + static_cast<int64_t>(dst_row) * zero_copy.sf_stride + pack, peer) =
+                                tma_buffer.get_sf_ptr()[pack];
+                        }
                     }
-                    if (lane_idx < 2)
-                        *transport.get_p2p_ptr(zero_copy.src_metadata + static_cast<int64_t>(dst_row) * (2 + kNumTopk) + lane_idx, peer) =
-                            lane_idx == 0 ? rank_idx * num_max_tokens_per_rank + token_idx : dst_slot * kNumTopk + owner_lane;
-                    __syncwarp();
                 }
             } else if (stored_dst_slot_idx >= 0) {
                 acquire_ready(position_of(stored_dst_rank_idx));
