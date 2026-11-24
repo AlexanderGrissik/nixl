@@ -792,7 +792,7 @@ adaptive_dispatch_impl(
                         const int dst_row = ptx::exchange(row, owner_lane);
                         if (task < kNumTopk * kNumSFPacks and dst_row >= 0) {
                             const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(dst_rank));
-                            *transport.get_p2p_ptr(zero_copy.sf + static_cast<int64_t>(dst_row) * zero_copy.sf_stride + pack, peer) =
+                            *transport.get_p2p_ptr(zero_copy.sf + static_cast<int64_t>(dst_row) * kNumSFPacks + pack, peer) =
                                 tma_buffer.get_sf_ptr()[pack];
                         }
                     }

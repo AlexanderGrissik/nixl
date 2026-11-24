@@ -209,7 +209,6 @@ struct ZeroCopyDispatch {
     topk_idx_t* topk_idx = nullptr;
     float* topk_weights = nullptr;
     int* src_metadata = nullptr;
-    int sf_stride = 0;
     int* enabled = nullptr;
 };
 

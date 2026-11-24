@@ -642,7 +642,7 @@ buffer::dispatch(const torch::Tensor& x,
         zero_copy_enabled = torch::empty({}, int_options);
         zero_copy = {zero_copy_layout.get_x(), sf.has_value() ? zero_copy_layout.get_sf() : nullptr,
                      zero_copy_layout.get_topk_idx(), topk_weights.has_value() ? zero_copy_layout.get_topk_weights() : nullptr,
-                     zero_copy_layout.get_src_metadata(), num_sf_packs, zero_copy_enabled->data_ptr<int>()};
+                     zero_copy_layout.get_src_metadata(), zero_copy_enabled->data_ptr<int>()};
         // Arena writes can happen in the main kernel, before its copy epilogue.
         stream_control_before_epilogue(previous_event_before_epilogue);
     }
