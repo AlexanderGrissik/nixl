@@ -279,11 +279,13 @@ without initializing a GPU, even if a rank will become available in a later phas
 Use `--help` for workload, format and timing options.
 
 `tests/elastic/test_elastic_ep.py` accepts an inline JSON plan or a
-plan file through `--plan`. `--benchmark` times dispatch, combine and the pair.
-`--kineto` times individual kernels. `--save-output` saves per-rank results
-to the selected path. Payload byte counts exclude transport overhead and are
-not per-NIC bandwidth measurements. `--dtype` selects BF16, FP8 or NVFP4
-dispatch for checked and timed pairs, with matching buffer capacity.
+plan file through `--plan`. `--benchmark` records a CUDA event before and after
+each call. It reports dispatch, the gap before combine, combine and total pair
+latency from the same samples. `--kineto` profiles the four kernels in each
+pair. `--save-output` saves per-rank results to the selected path. Payload byte
+counts exclude transport overhead and are not per-NIC bandwidth measurements.
+`--dtype` selects BF16, FP8 or NVFP4 dispatch for checked and timed pairs,
+with matching buffer capacity.
 Payload values and scales are checked byte for byte; combine stays BF16.
 
 A worker may start before its rank first participates. For a two-to-four
